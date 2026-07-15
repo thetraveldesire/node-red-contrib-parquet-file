@@ -1,0 +1,175 @@
+<script type="text/javascript">
+    RED.nodes.registerType('parquet-file', {
+        category: 'storage',
+        color: '#DEBD5C',
+        defaults: {
+            name: { value: "" },
+            filename: { value: "", required: true },
+            filenameType: { value: "str" },
+            mode: { value: "write" },
+            action: { value: "create" },
+            schemaMode: { value: "auto" },
+            schema: { value: [] },
+            compression: { value: "GZIP" },
+            dedupeKeys: { value: "" }
+        },
+        inputs: 1,
+        outputs: 1,
+        icon: "file.svg",
+        paletteLabel: "parquet file",
+        label: function () {
+            return this.name || (this.mode === "read" ? "read " : "write ") + (this.filename || "parquet file");
+        },
+        oneditprepare: function () {
+            const node = this;
+
+            $("#node-input-filename").typedInput({
+                default: 'str',
+                typeField: $("#node-input-filenameType"),
+                types: ['str', 'msg', 'flow', 'global']
+            });
+
+            function toggleModeFields() {
+                const mode = $("#node-input-mode").val();
+                if (mode === "read") {
+                    $(".parquet-write-only").hide();
+                } else {
+                    $(".parquet-write-only").show();
+                    toggleActionFields();
+                }
+            }
+            $("#node-input-mode").on("change", toggleModeFields);
+            toggleModeFields();
+
+            function toggleActionFields() {
+                if ($("#node-input-action").val() === "append") {
+                    $("#parquet-dedupe-row").show();
+                } else {
+                    $("#parquet-dedupe-row").hide();
+                }
+            }
+            $("#node-input-action").on("change", toggleActionFields);
+            toggleActionFields();
+
+            function toggleSchemaFields() {
+                const m = $("#node-input-schemaMode").val();
+                if (m === "manual") {
+                    $("#parquet-schema-row").show();
+                } else {
+                    $("#parquet-schema-row").hide();
+                }
+            }
+            $("#node-input-schemaMode").on("change", toggleSchemaFields);
+            toggleSchemaFields();
+
+            $("#node-input-schema-list").editableList({
+                addItem: function (container, i, item) {
+                    container.css({ overflow: 'hidden', whiteSpace: 'nowrap' });
+                    const row = $('<div/>').appendTo(container);
+                    const nameInput = $('<input/>', { type: 'text', style: 'width:55%; margin-right:5px;', placeholder: 'column name' })
+                        .val(item.name || "")
+                        .appendTo(row);
+                    const typeSelect = $('<select/>', { style: 'width:35%' }).appendTo(row);
+                    ['UTF8', 'INT32', 'INT64', 'DOUBLE', 'FLOAT', 'BOOLEAN'].forEach(function (t) {
+                        typeSelect.append($('<option/>', { value: t, text: t }));
+                    });
+                    typeSelect.val(item.type || 'UTF8');
+                    nameInput.on('change', function () { item.name = nameInput.val(); });
+                    typeSelect.on('change', function () { item.type = typeSelect.val(); });
+                },
+                removable: true,
+                sortable: true
+            });
+            (node.schema || []).forEach(function (f) {
+                $("#node-input-schema-list").editableList('addItem', f);
+            });
+        },
+        oneditsave: function () {
+            const items = $("#node-input-schema-list").editableList('items');
+            const schema = [];
+            items.each(function () {
+                const item = $(this).data('data');
+                if (item && item.name) schema.push({ name: item.name, type: item.type || 'UTF8' });
+            });
+            this.schema = schema;
+        }
+    });
+</script>
+
+<script type="text/html" data-template-name="parquet-file">
+    <div class="form-row">
+        <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+        <input type="text" id="node-input-name" placeholder="Name">
+    </div>
+
+    <div class="form-row">
+        <label for="node-input-filename"><i class="fa fa-file-o"></i> Filename</label>
+        <input type="text" id="node-input-filename" style="width:60%">
+        <input type="hidden" id="node-input-filenameType">
+    </div>
+
+    <div class="form-row">
+        <label for="node-input-mode"><i class="fa fa-exchange"></i> Mode</label>
+        <select id="node-input-mode" style="width:60%">
+            <option value="write">Write (msg.payload &rarr; file)</option>
+            <option value="read">Read (file &rarr; msg.payload)</option>
+        </select>
+    </div>
+
+    <div class="form-row parquet-write-only">
+        <label for="node-input-action"><i class="fa fa-cog"></i> Action</label>
+        <select id="node-input-action" style="width:60%">
+            <option value="create">Overwrite file</option>
+            <option value="append">Append rows (merge &amp; rewrite)</option>
+        </select>
+    </div>
+
+    <div class="form-row parquet-write-only" id="parquet-dedupe-row">
+        <label for="node-input-dedupeKeys"><i class="fa fa-key"></i> Dedupe on</label>
+        <input type="text" id="node-input-dedupeKeys" style="width:60%" placeholder="e.g. _time,section">
+    </div>
+
+    <div class="form-row parquet-write-only">
+        <label for="node-input-compression"><i class="fa fa-compress"></i> Compression</label>
+        <select id="node-input-compression" style="width:60%">
+            <option value="GZIP">GZIP (best size, default)</option>
+            <option value="SNAPPY">SNAPPY (faster, larger)</option>
+            <option value="UNCOMPRESSED">Uncompressed (not recommended)</option>
+        </select>
+    </div>
+
+    <div class="form-row parquet-write-only">
+        <label for="node-input-schemaMode"><i class="fa fa-list"></i> Schema</label>
+        <select id="node-input-schemaMode" style="width:60%">
+            <option value="auto">Auto-detect from first row</option>
+            <option value="manual">Define manually</option>
+        </select>
+    </div>
+
+    <div class="form-row parquet-write-only" id="parquet-schema-row">
+        <label style="vertical-align:top;"><i class="fa fa-columns"></i> Columns</label>
+        <ol id="node-input-schema-list" style="width:70%"></ol>
+    </div>
+</script>
+
+<script type="text/html" data-help-name="parquet-file">
+    <p>Reads or writes <a href="https://parquet.apache.org/" target="_blank">Apache Parquet</a> files, modeled after the core <b>file</b> node.</p>
+
+    <h3>Write mode</h3>
+    <p><code>msg.payload</code> should be a single object (one row) or an array of objects (many rows). Each object's keys become parquet columns.</p>
+    <ul>
+        <li><b>Overwrite</b> replaces the file completely with the rows in this message.</li>
+        <li><b>Append</b> reads any existing file, merges its rows with the new ones, and rewrites the file. Parquet's format doesn't support true in-place appends, so this reads the whole file into memory &mdash; fine for moderate sizes, but avoid it for very large files.</li>
+    </ul>
+    <p><b>Dedupe on</b> (append mode only): a comma-separated list of column names that uniquely identify a row, e.g. <code>_time,section</code>. If set, appending upserts on these keys instead of blindly concatenating &mdash; any incoming row with the same key as an existing one replaces it rather than duplicating it, and the file is kept sorted by the key. This is essential if your upstream query (e.g. an InfluxDB pull on a fixed lookback window like "last 1 hour" on a more-frequent-than-hourly trigger) can return overlapping data across runs, or if a run might get retried.</p>
+    <p><b>Schema:</b> "Auto-detect" infers column types from the first row of each message (numbers &rarr; INT64/DOUBLE, booleans &rarr; BOOLEAN, everything else &rarr; UTF8; <code>Date</code> objects are stored as ISO-8601 strings). "Define manually" lets you fix column names/types up front so every message writes a consistent schema.</p>
+    <p><b>Note on timestamps:</b> avoid the parquet <code>TIMESTAMP_MILLIS</code> type &mdash; the underlying library has a known bug reading it back on current Node.js versions. Store timestamps as an ISO string (UTF8, the auto-detect default for <code>Date</code>) or as epoch milliseconds (INT64) instead.</p>
+
+    <p><b>Compression:</b> defaults to GZIP, which typically shrinks repetitive sensor/PLC data to a small fraction of the equivalent CSV size. Uncompressed parquet carries enough per-file overhead (schema, headers, footer) that it can end up <i>larger</i> than CSV, especially for small row counts &mdash; leave GZIP on unless you have a specific reason not to.</p>
+
+    <h3>Read mode</h3>
+    <p>Reads the whole file and sets <code>msg.payload</code> to an array of row objects, plus <code>msg.rowCount</code>. INT64 columns are automatically converted from BigInt back to regular JS numbers so the result is safe to JSON-stringify and pass to downstream nodes.</p>
+
+    <h3>Filename</h3>
+    <p>Set a static path, or switch the field to <code>msg.</code> / <code>flow.</code> / <code>global.</code> to take it from elsewhere. If left blank, <code>msg.filename</code> is used.</p>
+</script>

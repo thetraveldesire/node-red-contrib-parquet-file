@@ -1,0 +1,24 @@
+{
+  "name": "node-red-contrib-parquet-file",
+  "version": "0.2.0",
+  "description": "Read and write Apache Parquet files in Node-RED, modeled after the core File node.",
+  "keywords": [
+    "node-red",
+    "parquet",
+    "file",
+    "opc-ua",
+    "data-logging"
+  ],
+  "license": "MIT",
+  "node-red": {
+    "nodes": {
+      "parquet-file": "parquet-file.js"
+    }
+  },
+  "dependencies": {
+    "parquetjs-lite": "^0.8.7"
+  },
+  "engines": {
+    "node": ">=14"
+  }
+}
