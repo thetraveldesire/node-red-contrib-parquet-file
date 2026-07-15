@@ -1,5 +1,10 @@
 # node-red-contrib-parquet-file
 
+[![npm version](https://img.shields.io/npm/v/node-red-contrib-parquet-file.svg)](https://www.npmjs.com/package/node-red-contrib-parquet-file)
+[![npm downloads](https://img.shields.io/npm/dm/node-red-contrib-parquet-file.svg)](https://www.npmjs.com/package/node-red-contrib-parquet-file)
+[![Socket Badge](https://badge.socket.dev/npm/package/node-red-contrib-parquet-file/latest)](https://socket.dev/npm/package/node-red-contrib-parquet-file)
+[![License](https://img.shields.io/npm/l/node-red-contrib-parquet-file.svg)](LICENSE)
+
 A custom Node-RED node that reads and writes [Apache Parquet](https://parquet.apache.org/) files, modeled on the behavior of the core **file** node (filename field, msg-driven filename, overwrite/append actions, status dot).
 
 ## Install
@@ -13,6 +18,19 @@ npm install /path/to/node-red-contrib-parquet-file
 Restart Node-RED. A new **parquet file** node will appear in the **storage** category of the palette.
 
 Alternatively, if you publish this to a private npm registry or git repo, `npm install <package-or-git-url>` works the same way.
+
+## Features
+
+- Read Apache Parquet files
+- Write Apache Parquet files
+- Automatic schema detection
+- Manual schema definition
+- GZIP and Snappy compression
+- Append and overwrite modes
+- Row deduplication (upsert)
+- Automatic directory creation
+- Dynamic filenames via msg/flow/global context
+- Safe concurrent writes
 
 ## Usage
 
