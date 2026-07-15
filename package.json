@@ -10,6 +10,20 @@
     "data-logging"
   ],
   "license": "MIT",
+  "author": "thetraveldesire",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thetraveldesire/node-red-contrib-parquet-file.git"
+  },
+  "homepage": "https://github.com/thetraveldesire/node-red-contrib-parquet-file#readme",
+  "bugs": {
+    "url": "https://github.com/thetraveldesire/node-red-contrib-parquet-file/issues"
+  },
+  "files": [
+    "parquet-file.js",
+    "parquet-file.html",
+    "icons"
+  ],
   "node-red": {
     "nodes": {
       "parquet-file": "parquet-file.js"
