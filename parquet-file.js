@@ -25,6 +25,7 @@ module.exports = function (RED) {
     }
 
     // ---- Infer a parquet column type from a JS value -----------------
+    // (used by inferTypeAcrossRows below, and directly for Date detection)
     function inferType(v) {
         if (typeof v === "boolean") return "BOOLEAN";
         if (typeof v === "number") {
@@ -43,7 +44,9 @@ module.exports = function (RED) {
             const type = fields[name].type;
             if (type === "INT32" || type === "INT64" || type === "DOUBLE" || type === "FLOAT") {
                 const v = coercedRow[name];
-                if (typeof v !== "number" || !Number.isFinite(v)) bad.push(name);
+                if (typeof v !== "number" || !Number.isFinite(v)) { bad.push(name); continue; }
+                if (type === "INT64" && Math.abs(v) >= Number.MAX_SAFE_INTEGER) { bad.push(name); continue; }
+                if (type === "INT32" && (v < -2147483648 || v > 2147483647)) bad.push(name);
             }
         }
         return bad;
@@ -63,6 +66,11 @@ module.exports = function (RED) {
                 v = JSON.stringify(v);
             } else if ((type === "INT32" || type === "INT64") && typeof v !== "number") {
                 v = parseInt(v, 10); // NaN on failure -- caught by invalidNumericFields, not silently zeroed
+            } else if ((type === "INT32" || type === "INT64") && typeof v === "number" && !Number.isInteger(v)) {
+                // a decimal value landed in an integer column (manual schema
+                // mismatch, or a batch with mixed int/float samples) --
+                // round rather than crash the whole write on one bad value
+                v = Math.round(v);
             } else if ((type === "DOUBLE" || type === "FLOAT") && typeof v !== "number") {
                 v = parseFloat(v); // NaN on failure -- caught by invalidNumericFields, not silently zeroed
             }
@@ -71,8 +79,34 @@ module.exports = function (RED) {
         return out;
     }
 
-    // ---- Build a ParquetSchema, either from config or auto-detected --
-    function buildSchema(node, sampleRow) {
+    // ---- Infer a column's type by scanning every row in the batch, not
+    // just the first -- otherwise a batch whose first row happens to be a
+    // whole number (e.g. 35) locks in INT64, and a later decimal value in
+    // the same batch (e.g. 35.7) crashes the writer instead of being typed
+    // correctly as DOUBLE from the start.
+    function inferTypeAcrossRows(rows, key) {
+        let sawNonInteger = false;
+        let sawBoolean = false;
+        let sawNumber = false;
+        let sawOther = false;
+        for (const row of rows) {
+            const v = row[key];
+            if (v === undefined || v === null) continue;
+            if (typeof v === "boolean") { sawBoolean = true; continue; }
+            if (typeof v === "number") {
+                sawNumber = true;
+                if (!Number.isInteger(v)) sawNonInteger = true;
+                continue;
+            }
+            sawOther = true;
+        }
+        if (sawOther) return "UTF8";
+        if (sawBoolean && !sawNumber) return "BOOLEAN";
+        if (sawNumber) return sawNonInteger ? "DOUBLE" : "INT64";
+        return "UTF8"; // all null/undefined in this batch -- safest default
+    }
+
+    function buildSchema(node, rows) {
         const codec = ["GZIP", "SNAPPY", "UNCOMPRESSED"].includes(node.compression) ? node.compression : "GZIP";
         let fieldDefs = {};
         if (node.schemaMode === "manual" && Array.isArray(node.schema) && node.schema.length) {
@@ -82,13 +116,16 @@ module.exports = function (RED) {
                 }
             });
         } else {
-            // auto-detect from the sample row
-            Object.keys(sampleRow || {}).forEach((k) => {
-                fieldDefs[k] = { type: inferType(sampleRow[k]), optional: true, compression: codec };
+            // auto-detect: union of keys across the whole batch, typed by
+            // scanning every row's value for that key (see inferTypeAcrossRows)
+            const allKeys = new Set();
+            rows.forEach((r) => Object.keys(r || {}).forEach((k) => allKeys.add(k)));
+            allKeys.forEach((k) => {
+                fieldDefs[k] = { type: inferTypeAcrossRows(rows, k), optional: true, compression: codec };
             });
         }
         if (Object.keys(fieldDefs).length === 0) {
-            throw new Error("no columns to write \u2014 payload row had no keys and no manual schema was defined");
+            throw new Error("no columns to write \u2014 payload row(s) had no keys and no manual schema was defined");
         }
         return { schema: new parquet.ParquetSchema(fieldDefs), fields: fieldDefs };
     }
@@ -242,7 +279,7 @@ module.exports = function (RED) {
             withFileLock(filename, async () => {
                 let schemaInfo;
                 try {
-                    schemaInfo = buildSchema(node, rows[0]);
+                    schemaInfo = buildSchema(node, rows);
                 } catch (err) {
                     throw new Error("schema error: " + err.message);
                 }

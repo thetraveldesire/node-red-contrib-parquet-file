@@ -78,6 +78,7 @@ For high-frequency raw logging instead of a periodic archival job, consider writ
 
 ## Version history
 
+- **0.3.0** — fixed the root cause of a real production crash: auto-detect schema now scans every row in a batch to infer each column's type, instead of just the first row. Previously, a batch whose first row happened to have a whole-number value (e.g. an analog reading at exactly `3.0`) would lock that column in as `INT64`, and any later row with a decimal (`3.5`) would crash the write with `"The number 3.5 cannot be converted to a BigInt because it is not an integer"`. Also: non-integer values landing in an integer column (e.g. via manual schema) are now rounded instead of crashing, and INT64/INT32 overflow values are dropped as invalid (with a warning) instead of crashing the whole batch.
 - **0.2.0** — dedupe-on-append (upsert by key columns), invalid-value validation (drops bad rows individually instead of crashing), fixed a race condition where concurrent writes to the same path could corrupt output, existing rows now re-coerced to current schema on append.
 - **0.1.2** — GZIP compression by default (previously uncompressed, which could be larger than CSV), BigInt→Number conversion on read.
 - **0.1.1** — auto-create missing directories before writing (fixes ENOENT on partitioned paths).
