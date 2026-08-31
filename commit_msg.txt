@@ -1,0 +1,21 @@
+﻿v0.4.1: fix ENOENT-on-rename race with directory-watching sync flows
+
+v0.4.0 made overwrite writes atomic via a temp-file-then-rename, but the
+temp file lived in the same directory as the final target. A separate
+flow that watches/syncs that directory (e.g. uploads new files to S3)
+could pick up the in-progress temp file and move/delete it before this
+node's own rename ran, failing with:
+
+  ENOENT: no such file or directory, rename '...tmp' -> '...parquet'
+
+The temp file now lives in a hidden .tmp subdirectory of the target's
+own directory instead of alongside it -- still the same filesystem, so
+rename() stays valid and atomic, but outside what a typical directory
+listing/sync tool traverses by convention (dotfiles/dot-dirs are
+skipped by default by most shell globs, rsync, and file watchers).
+
+Verified against two simulated sync scenarios: a directory-listing-only
+watcher (the common case) no longer races; a worst-case watcher that
+recurses into dotfiles unconditionally still can, so directory-syncing
+flows should also add an explicit exclude for .tmp/ or dotfiles on
+their own side. See AUDIT.md for full repro details.

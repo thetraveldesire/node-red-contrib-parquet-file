@@ -44,6 +44,7 @@ module.exports = function (RED) {
             const type = fields[name].type;
             if (type === "INT32" || type === "INT64" || type === "DOUBLE" || type === "FLOAT") {
                 const v = coercedRow[name];
+                if (v === null) continue; // explicit missing value -- fine, not garbage (see coerceRow)
                 if (typeof v !== "number" || !Number.isFinite(v)) { bad.push(name); continue; }
                 if (type === "INT64" && Math.abs(v) >= Number.MAX_SAFE_INTEGER) { bad.push(name); continue; }
                 if (type === "INT32" && (v < -2147483648 || v > 2147483647)) bad.push(name);
@@ -53,13 +54,18 @@ module.exports = function (RED) {
     }
 
     // ---- Coerce a row's values to match the target schema ------------
+    // All columns are declared `optional: true` in buildSchema, so a genuinely
+    // missing/null value is written as a real parquet NULL -- not faked as
+    // 0/"" -- otherwise "sensor didn't report" and "sensor reported exactly
+    // zero" become indistinguishable downstream (see AUDIT.md).
     function coerceRow(row, fields) {
         const out = {};
         for (const name of Object.keys(fields)) {
             let v = row[name];
             const type = fields[name].type;
             if (v === undefined || v === null) {
-                v = type === "UTF8" ? "" : 0;
+                out[name] = null;
+                continue;
             } else if (v instanceof Date) {
                 v = v.toISOString();
             } else if (type === "UTF8" && typeof v === "object") {
@@ -157,19 +163,70 @@ module.exports = function (RED) {
         return rows;
     }
 
-    // ---- Write an array of rows to filename using the given schema ---
+    // ---- Write an array of ALREADY-COERCED rows to filename, atomically ---
+    // Always writes through a temp file then renames into place: readers of
+    // `filename` (another parquet-file node, a dashboard poll, or this same
+    // process after a crash mid-write) only ever see either the fully-old
+    // file or the fully-new one -- never a truncated/partial one. Previously
+    // only the append path did this; overwrite ("create") wrote the target
+    // file directly, which destroyed the prior good file the instant the
+    // writer opened it, before a single row -- or the crash -- happened (see
+    // AUDIT.md). Runs inside withFileLock so concurrent messages to the same
+    // path can't collide on the same temp filename.
+    //
+    // The temp file lives in a hidden ".tmp" subdirectory of the target's own
+    // directory -- NOT directly alongside the target -- because an external
+    // process watching that directory (e.g. an S3 sync flow that uploads any
+    // new file it sees) can pick up a same-directory temp file and move/
+    // delete it before our own rename() runs, which fails with ENOENT on the
+    // source (see AUDIT.md, v0.4.1). A ".tmp" subdirectory is still on the
+    // same filesystem as the target (siblings share a device), so rename()
+    // stays valid and atomic; it's just outside what a typical directory
+    // listing/sync tool traverses by convention. This narrows the race but
+    // doesn't eliminate it if the external tool syncs everything
+    // unconditionally -- also exclude "**/.tmp/**" (or dotfiles generally)
+    // in that tool's own config for full protection.
+    // `rows` must already be coerced (coerceRow) -- this function does not
+    // re-coerce, avoiding doing that work twice on every write.
     async function writeRows(filename, schemaInfo, rows) {
-        await fs.promises.mkdir(path.dirname(filename), { recursive: true });
-        const writer = await parquet.ParquetWriter.openFile(schemaInfo.schema, filename);
+        const dir = path.dirname(filename);
+        const tmpDir = path.join(dir, ".tmp");
+        await fs.promises.mkdir(tmpDir, { recursive: true });
+        const tmp = path.join(tmpDir, "." + path.basename(filename) + "." + process.pid + "." +
+            Date.now() + "." + Math.random().toString(36).slice(2) + ".tmp");
+        const writer = await parquet.ParquetWriter.openFile(schemaInfo.schema, tmp);
         for (const r of rows) {
-            await writer.appendRow(coerceRow(r, schemaInfo.fields));
+            await writer.appendRow(r);
         }
         await writer.close();
+        await fs.promises.rename(tmp, filename);
     }
 
     // ---- Build a stable string key from a row's dedupe columns --------
     function dedupeKey(row, keys) {
         return keys.map((k) => String(row[k])).join("\u0001"); // \u0001 = safe separator, won't appear in normal data
+    }
+
+    // ---- Guard against a mistyped "Dedupe on" column name --------------
+    // If a configured dedupe key doesn't match any real column, every row's
+    // key evaluates to the same string (String(undefined)), so mergeRows
+    // would treat the ENTIRE file as one duplicate group and silently
+    // collapse it down to a single row. This has no crash, no race, no
+    // scale involved -- just a plain typo in a text field -- and was the
+    // single most destructive bug found in this node (see AUDIT.md). Fail
+    // loudly instead of merging.
+    function validateDedupeKeys(dedupeKeys, fields) {
+        if (!dedupeKeys || dedupeKeys.length === 0) return;
+        const known = Object.keys(fields);
+        const unknown = dedupeKeys.filter((k) => !known.includes(k));
+        if (unknown.length > 0) {
+            throw new Error(
+                "dedupe key(s) not found among this file's columns: " + unknown.join(", ") +
+                " -- known columns: " + (known.join(", ") || "(none)") +
+                ". Check \"Dedupe on\" for a typo/case mismatch; refusing to merge " +
+                "rather than risk silently collapsing rows that don't actually share a key."
+            );
+        }
     }
 
     // ---- Merge existing + new rows, upserting on dedupeKeys if given --
@@ -277,11 +334,30 @@ module.exports = function (RED) {
             node.status({ fill: "blue", shape: "dot", text: "writing" });
 
             withFileLock(filename, async () => {
+                const isAppend = node.action === "append" && fs.existsSync(filename);
+
+                // Read the existing file BEFORE building the schema (append only).
+                // In auto mode, the schema is inferred from the union of the
+                // existing file's columns and this batch's columns -- not just
+                // this batch -- so a batch that happens to be missing a column
+                // (e.g. a sensor value Influx omitted because it was null)
+                // doesn't silently drop that column from every existing row when
+                // the file gets rewritten. See AUDIT.md.
+                let existingRows = [];
+                if (isAppend) {
+                    existingRows = await readAllRows(filename);
+                }
+
                 let schemaInfo;
                 try {
-                    schemaInfo = buildSchema(node, rows);
+                    const rowsForSchema = isAppend ? existingRows.concat(rows) : rows;
+                    schemaInfo = buildSchema(node, rowsForSchema);
                 } catch (err) {
                     throw new Error("schema error: " + err.message);
+                }
+
+                if (node.action === "append") {
+                    validateDedupeKeys(node.dedupeKeys, schemaInfo.fields);
                 }
 
                 const { valid: coercedNew, invalid: invalidNew } = coerceAndValidate(rows, schemaInfo.fields);
@@ -294,19 +370,15 @@ module.exports = function (RED) {
                     throw new Error("all " + rows.length + " row(s) had invalid numeric values \u2014 nothing written (see node.warn for details)");
                 }
 
-                if (node.action === "append" && fs.existsSync(filename)) {
+                if (isAppend) {
                     // Parquet files can't be appended to in place (footer is
                     // written once at close), so merge old + new rows and
-                    // rewrite the file via a temp file, then swap it in.
-                    // Runs inside withFileLock so concurrent messages to the
-                    // same path can't race on the same temp file / rename.
-                    const existingRows = await readAllRows(filename);
+                    // rewrite the file. writeRows() writes through a temp file
+                    // and renames atomically, so a concurrent read or a crash
+                    // mid-write only ever sees the fully-old or fully-new file.
                     const coercedExisting = existingRows.map((r) => coerceRow(r, schemaInfo.fields));
                     const merged = mergeRows(coercedExisting, coercedNew, node.dedupeKeys);
-                    const tmp = filename + "." + process.pid + "." + Date.now() + "." +
-                        Math.random().toString(36).slice(2) + ".tmp";
-                    await writeRows(tmp, schemaInfo, merged);
-                    await fs.promises.rename(tmp, filename);
+                    await writeRows(filename, schemaInfo, merged);
                     return {
                         totalRows: merged.length,
                         incomingRows: coercedNew.length,
